@@ -39,6 +39,8 @@ class TelegramBridge:
 
         self.poll_long_timeout = int(os.getenv("TELEGRAM_POLL_TIMEOUT_SECONDS", 25))
         self.error_backoff = int(os.getenv("TELEGRAM_ERROR_BACKOFF_SECONDS", 5))
+        self.send_attempts = max(1, int(os.getenv("TELEGRAM_SEND_ATTEMPTS", 3)))
+        self.send_retry_backoff = float(os.getenv("TELEGRAM_SEND_RETRY_SECONDS", 1))
         self.enabled = bool(self.token and self.allowed_chat_id)
 
         self._offset: Optional[int] = None
@@ -58,25 +60,75 @@ class TelegramBridge:
         """Inject the outbound SMS handler. Signature: async (recipient_phone, message_text) -> bool."""
         self._sms_sender = sender
 
+    def _redact(self, text: str) -> str:
+        """Strip the bot token; httpx errors embed the full request URL."""
+        return text.replace(self.token, "<token>") if self.token else text
+
+    def _describe(self, e: Exception) -> str:
+        # str() of httpx.ConnectError and friends is often empty, which used to
+        # log a bare "sendMessage failed:"; always lead with the type. Status
+        # errors add a second "For more information" line; keep the first.
+        msg = str(e).split("\n", 1)[0]
+        detail = f"{type(e).__name__}: {msg}" if msg else type(e).__name__
+        return self._redact(detail)
+
+    def _retry_delay(self, e: Exception, attempt: int) -> Optional[float]:
+        """Seconds to wait before retrying `e`, or None if a retry won't help."""
+        if isinstance(e, httpx.TransportError):
+            return self.send_retry_backoff * attempt
+        if isinstance(e, httpx.HTTPStatusError):
+            status = e.response.status_code
+            if status == 429:
+                try:
+                    return min(float(e.response.json()["parameters"]["retry_after"]), 30.0)
+                except Exception:
+                    return self.send_retry_backoff * attempt
+            if status >= 500:
+                return self.send_retry_backoff * attempt
+        # Other 4xx (bad HTML, chat not found, ...) fail the same way every time.
+        return None
+
+    async def _post(self, method: str, timeout: float, **kwargs) -> bool:
+        """POST to a Bot API method, retrying transient failures.
+
+        Every call opens a fresh connection, and a single connection reset used
+        to drop the message outright, inbound SMS forwards included. Retrying
+        a read timeout can duplicate a message Telegram already accepted;
+        that's preferred over losing one.
+        """
+        for attempt in range(1, self.send_attempts + 1):
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    resp = await client.post(f"{self.base_url}/{method}", **kwargs)
+                    resp.raise_for_status()
+                    return True
+            except Exception as e:
+                delay = self._retry_delay(e, attempt)
+                if delay is None or attempt == self.send_attempts:
+                    logger.warning(
+                        f"Telegram {method} failed after {attempt} attempt(s): {self._describe(e)}"
+                    )
+                    return False
+                logger.info(
+                    f"Telegram {method} attempt {attempt}/{self.send_attempts} failed "
+                    f"({self._describe(e)}); retrying in {delay:g}s"
+                )
+                await asyncio.sleep(delay)
+        return False
+
     async def send_message(self, text: str, parse_mode: str = "HTML") -> bool:
         if not self.enabled:
             return False
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                resp = await client.post(
-                    f"{self.base_url}/sendMessage",
-                    json={
-                        "chat_id": self.allowed_chat_id,
-                        "text": text,
-                        "parse_mode": parse_mode,
-                        "disable_web_page_preview": True,
-                    },
-                )
-                resp.raise_for_status()
-                return True
-        except Exception as e:
-            logger.warning(f"Telegram sendMessage failed: {e}")
-            return False
+        return await self._post(
+            "sendMessage",
+            timeout=10,
+            json={
+                "chat_id": self.allowed_chat_id,
+                "text": text,
+                "parse_mode": parse_mode,
+                "disable_web_page_preview": True,
+            },
+        )
 
     def _build_header(
         self,
@@ -146,25 +198,19 @@ class TelegramBridge:
 
         # sendPhoto Bot API limit is 10 MB; MMS attachments are typically <1 MB
         # but guard anyway and fall back to sendDocument for the oversize case.
-        endpoint = "/sendPhoto" if len(image_bytes) <= 10 * 1024 * 1024 else "/sendDocument"
-        field = "photo" if endpoint == "/sendPhoto" else "document"
+        method = "sendPhoto" if len(image_bytes) <= 10 * 1024 * 1024 else "sendDocument"
+        field = "photo" if method == "sendPhoto" else "document"
 
-        try:
-            async with httpx.AsyncClient(timeout=30) as client:
-                files = {field: (image_name, image_bytes, image_mime)}
-                data = {
-                    "chat_id": str(self.allowed_chat_id),
-                    "caption": text,
-                    "parse_mode": "HTML",
-                }
-                resp = await client.post(
-                    f"{self.base_url}{endpoint}",
-                    data=data,
-                    files=files,
-                )
-                resp.raise_for_status()
-        except Exception as e:
-            logger.warning(f"Telegram {endpoint} failed: {e}")
+        await self._post(
+            method,
+            timeout=30,
+            data={
+                "chat_id": str(self.allowed_chat_id),
+                "caption": text,
+                "parse_mode": "HTML",
+            },
+            files={field: (image_name, image_bytes, image_mime)},
+        )
 
     def start(self):
         """Start the polling worker (no-op if disabled or already running)."""
@@ -207,7 +253,9 @@ class TelegramBridge:
                         isinstance(e, httpx.HTTPStatusError)
                         and 500 <= e.response.status_code < 600
                     )
-                    msg = str(e) or "(no message)"
+                    # The 429 HTTPStatusError text carries the getUpdates URL,
+                    # bot token included.
+                    msg = self._redact(str(e).split("\n", 1)[0]) or "(no message)"
                     if is_transient:
                         logger.debug(
                             "Telegram poll transient: %s: %s",

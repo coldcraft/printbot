@@ -1,0 +1,30 @@
+# Pin TLS key exchange to classic groups.
+#
+# python:3.12-slim links OpenSSL 3.5, whose default groups include the
+# post-quantum X25519MLKEM768 hybrid. Its key share pushes the ClientHello
+# past one TCP segment, and api.telegram.org's edge resets a share of those
+# handshakes (~13% of fresh connections, measured 2026-10-30; 0/70 with this
+# file). Each reset used to drop a Telegram message outright, inbound SMS
+# forwards included.
+#
+# Wired up via ENV OPENSSL_CONF in the Dockerfile. This replaces the system
+# /etc/ssl/openssl.cnf, which only activates the default provider, so that
+# is mirrored here.
+
+openssl_conf = openssl_init
+
+[openssl_init]
+providers = provider_sect
+ssl_conf = ssl_sect
+
+[provider_sect]
+default = default_sect
+
+[default_sect]
+activate = 1
+
+[ssl_sect]
+system_default = system_default_sect
+
+[system_default_sect]
+Groups = X25519:P-256:P-384
