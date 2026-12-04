@@ -59,13 +59,13 @@ The router classifies every message into one of five intents: `reminder`, `url`,
 
 ## Features
 
-- **Multiple inbound sources**: SMS Gateway by capcom6 (local Android device, with HMAC signing), TextBee webhook, and a Telegram bridge. The bridge can preview and approve prints before they fire.
+- **Multiple inbound sources**: SMS Gateway by capcom6 (local Android device, with HMAC signing) and a Telegram bridge. The bridge can preview and approve prints before they fire.
 - **Ollama intent parsing**: runs locally with no cloud API. Choose any model that returns clean JSON (`mistral` is the default).
 - **Question grounding**: for `question` intents the router can fetch a small page snippet first. The model then has real context, not just training data.
 - **ESC/POS output**: Epson TM-T88V compatible. Codepage and timezone are configurable.
 - **Software simulator**: `dev_printer.py` listens on port 9100 and renders receipts in your terminal exactly as they print.
 - **Disk-backed job queue**: retry, dedup, and rate limiting (per-sender, sliding window with cooldown).
-- **Outbound replies**: the Telegram bridge can answer the sender by SMS via TextBee or SMS Gateway.
+- **Outbound replies**: the Telegram bridge can answer the sender by SMS via SMS Gateway.
 - **Docker and bare-metal** dev workflows.
 
 ## Quick start
@@ -80,7 +80,7 @@ The router classifies every message into one of five intents: `reminder`, `url`,
    ```powershell
    copy .env.example .env
    ```
-   Leave `TELEGRAM_*`, `TEXTBEE_*`, and `SMSGATE_*` blank to disable any source you do not use.
+   Leave `TELEGRAM_*` and `SMSGATE_*` blank to disable any source you do not use. Leave `PRINTBOT_API_KEY` blank to run without an API key.
 3. Start the simulator (terminal 1)
    ```powershell
    python dev_printer.py
@@ -100,12 +100,28 @@ The router classifies every message into one of five intents: `reminder`, `url`,
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/webhook/sms-gate` | Inbound from SMS Gateway by capcom6 (HMAC-verified when you set `SMSGATE_SIGNING_KEY`) |
-| `POST` | `/webhook/textbee` | Inbound from TextBee (key-verified when you set `TEXTBEE_WEBHOOK_KEY`) |
 | `POST` | `/test/print` | Classify and print a message by hand |
 | `POST` | `/test/photo` | Print a test photo / image fixture |
+| `POST` | `/sms/send` | Send an SMS through the phone and copy it to the Telegram thread |
+| `GET`  | `/sms/inbox?since=<ISO-8601>&limit=<n>` | Texts the phone received at or after `since`, newest first, times in UTC |
+| `POST` | `/call/open`, `/call/append`, `/call/close` | Print a call receipt in two parts and hold the paper between them |
+| `GET`  | `/call/status` | The open call receipt, if there is one |
 | `GET`  | `/queue/status` | Snapshot of pending/retry jobs |
 | `POST` | `/queue/retry` | Force-retry queued jobs |
 | `GET`  | `/health` | Liveness |
+
+### API key
+
+Set `PRINTBOT_API_KEY` and every route needs the header `X-Api-Key: <key>`. A request without the correct key gets `401`. These routes stay open:
+
+- `/health`
+- `/webhook/sms-gate`. The phone cannot send the header. Set `SMSGATE_SIGNING_KEY` to protect this route.
+
+A request from inside the container (loopback) does not need the key. When `PRINTBOT_API_KEY` is blank, the check is off.
+
+```powershell
+curl -H "X-Api-Key: $env:PRINTBOT_API_KEY" "http://localhost:8000/sms/inbox?since=2026-12-04T00:00:00Z"
+```
 
 ## Environment variables
 
@@ -117,7 +133,7 @@ The full list with defaults is in [.env.example](.env.example). These are the on
 - `MAX_MESSAGE_CHARS`
 - `QUESTION_CONTEXT_ENABLED`, `QUESTION_CONTEXT_TIMEOUT_SECONDS`, `QUESTION_CONTEXT_MAX_CHARS`
 - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`
-- `TEXTBEE_API_KEY`, `TEXTBEE_DEVICE_ID`, `TEXTBEE_WEBHOOK_KEY`
+- `PRINTBOT_API_KEY`
 - `SMSGATE_BASE_URL`, `SMSGATE_USERNAME`, `SMSGATE_PASSWORD`, `SMSGATE_SIGNING_KEY`
 - `CONTACTS_PATH`: optional JSON map from E.164 number to friendly label (see [contacts.sample.json](contacts.sample.json))
 
@@ -144,11 +160,14 @@ app/
   question_context.py
   photo_fixtures.py
   telegram_bridge.py Long-poll Telegram bot for review-before-print
-  smsgate_outbound.py / textbee_outbound.py   Outbound SMS clients
+  smsgate_outbound.py SMS Gateway client: send SMS, read the phone's inbox
+  auth.py            X-Api-Key check
+  call_session.py    Held-open call receipts
   logger.py
 dev_printer.py       Simulator server + interactive composer
 printer_simulator.py ESC/POS interpreter (used by the simulator)
 test_receipts.py     Generates the sample receipts shown above
+tests/               pytest suite for the API key and /sms/inbox (pip install -r requirements-dev.txt, then pytest tests)
 prompts/system.txt   Ollama system prompt: intents and guardrails
 ```
 

@@ -8,21 +8,21 @@ import re
 import hmac
 import base64
 import hashlib
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Query, Request
 from pydantic import BaseModel
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 import json
 from typing import Any, Dict, Optional
 from dotenv import load_dotenv
 
 from logger import setup_logger
+from auth import ApiKeyMiddleware, configured_key
 from router import Router
 from call_session import CallSessionManager, CallSessionBusy, CallSessionUnknown
 from job_queue import JobQueue
 from telegram_bridge import TelegramBridge, _escape_html
-from textbee_outbound import TextBeeOutbound
-from smsgate_outbound import SMSGateOutbound
+from smsgate_outbound import SMSGateOutbound, SMSGateError
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(APP_DIR)
@@ -32,6 +32,8 @@ load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 logger = setup_logger(__name__)
 
 app = FastAPI(title="PrintBot", version="0.1.0")
+# Every route except /health and /webhook/sms-gate needs X-Api-Key (see auth.py).
+app.add_middleware(ApiKeyMiddleware)
 
 # Initialize components
 router = Router()
@@ -40,16 +42,11 @@ router.set_job_queue(job_queue)
 call_sessions = CallSessionManager(router)
 telegram = TelegramBridge()
 smsgate = SMSGateOutbound()
-textbee = TextBeeOutbound()
-# Prefer SMS Gateway (local burner) for outbound; fall back to TextBee if it
-# isn't configured. TextBee can be retired entirely once SMSGate is stable.
-if smsgate.enabled:
-    telegram.set_sms_sender(smsgate.send)
-else:
-    telegram.set_sms_sender(textbee.send)
+# Telegram replies go out as SMS through the burner phone.
+telegram.set_sms_sender(smsgate.send)
 
-class TextBeeWebhook(BaseModel):
-    """TextBee webhook payload"""
+class InboundSms(BaseModel):
+    """One inbound text, normalized from the gateway webhook."""
     phone: str
     message: str
     timestamp: Optional[str] = None
@@ -64,41 +61,6 @@ def _first_non_empty(payload: Dict[str, Any], keys: list[str]) -> Optional[str]:
         if isinstance(value, (int, float)):
             return str(value)
     return None
-
-
-def _normalize_textbee_payload(payload: Dict[str, Any]) -> Optional[TextBeeWebhook]:
-    event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    merged = {**payload, **event, **data}
-
-    phone = _first_non_empty(
-        merged,
-        ["phone", "from", "sender", "source", "phoneNumber", "from_number", "msisdn"],
-    )
-    message = _first_non_empty(
-        merged,
-        ["message", "text", "body", "content", "msg", "sms"],
-    )
-    timestamp = _first_non_empty(
-        merged,
-        ["timestamp", "time", "sentAt", "created_at", "date"],
-    )
-
-    bypass_value = merged.get("bypass_rate_limit", False)
-    if isinstance(bypass_value, str):
-        bypass_value = bypass_value.strip().lower() in {"1", "true", "yes", "on"}
-    else:
-        bypass_value = bool(bypass_value)
-
-    if not phone or not message:
-        return None
-
-    return TextBeeWebhook(
-        phone=phone,
-        message=message,
-        timestamp=timestamp,
-        bypass_rate_limit=bypass_value,
-    )
 
 
 def _normalize_e164_us(phone: Optional[str]) -> str:
@@ -129,7 +91,7 @@ def _truncate_for_log(obj: Any, max_str: int = 200) -> Any:
 
 def _normalize_smsgate_payload(
     payload: Dict[str, Any],
-) -> tuple[Optional[TextBeeWebhook], str]:
+) -> tuple[Optional[InboundSms], str]:
     """
     Normalize a capcom6 SMS Gateway webhook into our common record shape.
     Returns (record, event_type). Record is None for unsupported events
@@ -149,7 +111,7 @@ def _normalize_smsgate_payload(
         return None, event_type
 
     return (
-        TextBeeWebhook(
+        InboundSms(
             phone=phone,
             message=message,
             timestamp=timestamp,
@@ -178,22 +140,24 @@ def _verify_smsgate_signature(
     return hmac.compare_digest(expected, signature.strip())
 
 
-def _extract_incoming_key(payload: Dict[str, Any], request: Request) -> Optional[str]:
-    candidates = [
-        payload.get("key"),
-        payload.get("webhook_key"),
-        payload.get("secret"),
-        request.query_params.get("key"),
-        request.headers.get("x-webhook-key"),
-        request.headers.get("x-textbee-key"),
-        request.headers.get("authorization"),
-    ]
-    for value in candidates:
-        if isinstance(value, str) and value.strip():
-            if value.lower().startswith("bearer "):
-                return value[7:].strip()
-            return value.strip()
-    return None
+def _parse_since(value: str) -> Optional[datetime]:
+    """Parse the `since` query value into an aware UTC datetime, or None.
+
+    A value with no offset is read as UTC. An unencoded "+" in a query string
+    arrives as a space ("...T00:00:00 00:00"), so that one is put back.
+    """
+    text = (value or "").strip()
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        try:
+            parsed = datetime.fromisoformat(re.sub(r" (\d{2}:?\d{2})$", r"+\1", text))
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
 
 class TestPrintRequest(BaseModel):
     """Manual test print endpoint"""
@@ -221,6 +185,10 @@ async def startup():
         )
         raise SystemExit(2)
     logger.info("PrintBot starting up...")
+    if configured_key():
+        logger.info("API key check enabled (open: /health, /webhook/sms-gate)")
+    else:
+        logger.warning("API key check DISABLED: PRINTBOT_API_KEY is empty")
     await router.connect_printer()
     await job_queue.load_from_disk()
     await router.process_queue()
@@ -246,100 +214,6 @@ async def health():
         "timestamp": datetime.utcnow().isoformat(),
         "printer_connected": router.printer_connected
     }
-
-@app.post("/webhook/textbee")
-async def textbee_webhook(request: Request, background_tasks: BackgroundTasks):
-    """
-    Webhook receiver from TextBee SMS gateway.
-    Validates rate limits, routes to Ollama, queues print job.
-    """
-    try:
-        content_type = (request.headers.get("content-type") or "").lower()
-        raw_payload: Dict[str, Any] = {}
-
-        if "application/json" in content_type:
-            candidate = await request.json()
-            if isinstance(candidate, dict):
-                raw_payload = candidate
-        else:
-            form_data = await request.form()
-            raw_payload = dict(form_data)
-
-        payload = _normalize_textbee_payload(raw_payload)
-        if not payload:
-            logger.warning(f"Rejected webhook payload with unsupported schema. Keys={sorted(raw_payload.keys())}")
-            return {
-                "status": "invalid_payload",
-                "message": "Webhook payload missing required phone/message fields",
-            }
-
-        expected_key = os.getenv("TEXTBEE_WEBHOOK_KEY", "").strip()
-        incoming_key = _extract_incoming_key(raw_payload, request)
-        if expected_key and incoming_key != expected_key:
-            logger.warning(
-                "Webhook rejected: %s",
-                "missing key" if not incoming_key else "invalid key",
-            )
-            return {"status": "unauthorized", "message": "Invalid webhook key"}
-
-        logger.info(f"Incoming webhook normalized: sender={payload.phone}, chars={len(payload.message)}")
-
-        # Idempotency: drop duplicate deliveries (TextBee retries, double-fires)
-        if router.is_duplicate_message(payload.phone, payload.message, payload.timestamp):
-            logger.info(f"Duplicate webhook dropped for {payload.phone}")
-            return {"status": "duplicate", "message": "Already received"}
-
-        # Rate limit check (unless bypassed)
-        if not payload.bypass_rate_limit:
-            rate_limited, remaining_cooldown = router.check_rate_limit(payload.phone)
-            if rate_limited:
-                logger.warning(f"Rate limit hit for {payload.phone}, cooldown: {remaining_cooldown}s")
-                return {
-                    "status": "rate_limited",
-                    "message": f"Too many messages. Try again in {remaining_cooldown} seconds."
-                }
-        else:
-            logger.info(f"Bypassing rate limit for {payload.phone}")
-
-        # Character limit check (soft truncate)
-        max_chars = int(os.getenv("MAX_MESSAGE_CHARS", 500))
-        if len(payload.message) > max_chars:
-            logger.info(f"Message truncated for {payload.phone}: {len(payload.message)} -> {max_chars}")
-            payload.message = payload.message[:max_chars]
-
-        effective_timestamp = payload.timestamp or datetime.utcnow().isoformat()
-
-        # Mirror inbound SMS to Telegram (fire-and-forget; failure must not block printing)
-        sender_label = router._resolve_sender_label(payload.phone) or payload.phone
-        background_tasks.add_task(
-            telegram.forward_sms,
-            sender_phone=payload.phone,
-            sender_label=sender_label,
-            message=payload.message,
-            timestamp=effective_timestamp,
-        )
-
-        # Hand off Ollama parse + print to a background task so we ack the webhook
-        # immediately. This prevents TextBee retries (and duplicate prints) when
-        # Ollama is slow.
-        background_tasks.add_task(
-            router.process_message,
-            message=payload.message,
-            sender=payload.phone,
-            timestamp=effective_timestamp,
-        )
-
-        return {
-            "status": "accepted",
-            "message": "Your message will be printed shortly"
-        }
-
-    except Exception as e:
-        logger.error(f"Error processing webhook: {str(e)}", exc_info=True)
-        return {
-            "status": "error",
-            "message": str(e)
-        }
 
 @app.post("/webhook/sms-gate")
 async def smsgate_webhook(request: Request, background_tasks: BackgroundTasks):
@@ -576,7 +450,7 @@ async def smsgate_webhook(request: Request, background_tasks: BackgroundTasks):
 @app.post("/test/print")
 async def test_print(request: TestPrintRequest, background_tasks: BackgroundTasks):
     """
-    Manual test endpoint — send JSON directly without TextBee.
+    Manual test endpoint — send JSON directly without an SMS.
     Useful for development and debugging.
     """
     try:
@@ -612,8 +486,7 @@ async def sms_send(request: SmsSendRequest):
     same thread as the inbound messages. Calling the SMS gateway's API directly
     works, but bypasses this bridge — the send then leaves no trace in Telegram.
     """
-    sender = smsgate if smsgate.enabled else textbee
-    ok = await sender.send(request.recipient, request.message)
+    ok = await smsgate.send(request.recipient, request.message)
 
     label = router._resolve_sender_label(request.recipient) or request.recipient
     status = "✅ Sent" if ok else "❌ Failed to send"
@@ -624,6 +497,30 @@ async def sms_send(request: SmsSendRequest):
         f"<pre>{_escape_html(request.message)}</pre>"
     )
     return {"status": "sent" if ok else "failed", "recipient": request.recipient}
+
+
+@app.get("/sms/inbox")
+async def sms_inbox(
+    since: str = Query(..., description="ISO-8601 time; only messages at or after it are returned"),
+    limit: int = Query(100, ge=1, le=1000),
+):
+    """Texts the burner phone has received at or after `since`, newest first.
+
+    Proxies the phone's /inbox so a remote caller needs only the printbot key,
+    not the phone's own login. `received` is in UTC.
+    """
+    since_utc = _parse_since(since)
+    if since_utc is None:
+        raise HTTPException(
+            status_code=400,
+            detail="since must be an ISO-8601 time, for example 2026-12-04T15:00:00Z",
+        )
+    try:
+        messages = await smsgate.inbox(since_utc, limit)
+    except SMSGateError as e:
+        logger.warning(f"sms/inbox failed: {e}")
+        raise HTTPException(status_code=502, detail=str(e))
+    return {"messages": messages}
 
 
 @app.post("/test/photo")

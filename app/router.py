@@ -1,6 +1,6 @@
 """
 Router — Orchestrates Ollama calls, intent parsing, rate limiting.
-Core of the TextBee → Ollama → Printer loop.
+Core of the SMS → Ollama → Printer loop.
 """
 
 import os
