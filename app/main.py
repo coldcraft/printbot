@@ -18,8 +18,9 @@ from dotenv import load_dotenv
 
 from logger import setup_logger
 from router import Router
+from call_session import CallSessionManager, CallSessionBusy, CallSessionUnknown
 from job_queue import JobQueue
-from telegram_bridge import TelegramBridge
+from telegram_bridge import TelegramBridge, _escape_html
 from textbee_outbound import TextBeeOutbound
 from smsgate_outbound import SMSGateOutbound
 
@@ -36,6 +37,7 @@ app = FastAPI(title="PrintBot", version="0.1.0")
 router = Router()
 job_queue = JobQueue()
 router.set_job_queue(job_queue)
+call_sessions = CallSessionManager(router)
 telegram = TelegramBridge()
 smsgate = SMSGateOutbound()
 textbee = TextBeeOutbound()
@@ -198,10 +200,26 @@ class TestPrintRequest(BaseModel):
     intent_type: str  # "reminder", "url", "question", etc.
     content: str
     bypass_rate_limit: bool = False
+    sender: str = "test_endpoint"
+    via: str = "SMS"      # non-"SMS" prints a "printed by <via>" footer (e.g. megamind)
+    url: Optional[str] = None  # with intent_type "url": shown under the title and printed as a QR code
+
+
+class SmsSendRequest(BaseModel):
+    """Outbound SMS that also gets mirrored into the Telegram thread."""
+    recipient: str        # E.164, e.g. +13125550199
+    message: str
+    via: str = "api"      # free-text label for who sent it (claude, megamind, ...)
 
 @app.on_event("startup")
 async def startup():
     """Initialize on startup"""
+    if not os.path.exists("/app/config/.expected-mount"):
+        logger.error(
+            "FATAL: sentinel /app/config/.expected-mount missing — /app/config looks like "
+            "a Docker-auto-created empty dir, not the real bind mount. Refusing to start."
+        )
+        raise SystemExit(2)
     logger.info("PrintBot starting up...")
     await router.connect_printer()
     await job_queue.load_from_disk()
@@ -214,6 +232,7 @@ async def startup():
 async def shutdown():
     """Cleanup on shutdown"""
     logger.info("PrintBot shutting down...")
+    await call_sessions.shutdown()
     await telegram.stop()
     await router.stop_queue_worker()
     await router.disconnect_printer()
@@ -564,10 +583,13 @@ async def test_print(request: TestPrintRequest, background_tasks: BackgroundTask
         print_job = {
             "intent_type": request.intent_type,
             "content": request.content,
-            "sender": "test_endpoint",
+            "sender": request.sender,
+            "via": request.via,
             "timestamp": datetime.utcnow().isoformat(),
             "test_mode": True
         }
+        if request.url:
+            print_job["metadata"] = {"original_url": request.url}
 
         logger.info(f"Test print job: {request.intent_type}")
         background_tasks.add_task(router.print_job, print_job)
@@ -581,6 +603,28 @@ async def test_print(request: TestPrintRequest, background_tasks: BackgroundTask
     except Exception as e:
         logger.error(f"Error in test print: {str(e)}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/sms/send")
+async def sms_send(request: SmsSendRequest):
+    """Send an outbound SMS *and* mirror it into the Telegram thread.
+
+    Exists so replies sent by tooling (Claude, scripts, megamind) show up in the
+    same thread as the inbound messages. Calling the SMS gateway's API directly
+    works, but bypasses this bridge — the send then leaves no trace in Telegram.
+    """
+    sender = smsgate if smsgate.enabled else textbee
+    ok = await sender.send(request.recipient, request.message)
+
+    label = router._resolve_sender_label(request.recipient) or request.recipient
+    status = "✅ Sent" if ok else "❌ Failed to send"
+    await telegram.send_message(
+        f"📤 <b>{status} to {_escape_html(label)}</b>"
+        f" (<code>{_escape_html(request.recipient)}</code>)"
+        f"\n<i>via {_escape_html(request.via)}</i>\n\n"
+        f"<pre>{_escape_html(request.message)}</pre>"
+    )
+    return {"status": "sent" if ok else "failed", "recipient": request.recipient}
+
 
 @app.post("/test/photo")
 async def test_photo(background_tasks: BackgroundTasks):
@@ -608,6 +652,86 @@ async def test_photo(background_tasks: BackgroundTasks):
     except Exception as e:
         logger.error(f"Error in test photo: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class CallOpenRequest(BaseModel):
+    """Open a held-open call receipt. Blocks other print jobs until closed."""
+    session_id: str
+    content: str
+    title: Optional[str] = "INCOMING CALL"
+    feed_lines: int = 7          # paper advanced so the caller ID clears the cutter
+    timestamp: Optional[str] = None
+
+
+class CallAppendRequest(BaseModel):
+    session_id: str
+    content: str
+    feed_lines: int = 0
+
+
+class CallCloseRequest(BaseModel):
+    session_id: str
+    content: Optional[str] = None
+    via: str = "collie manatee"
+
+
+@app.post("/call/open")
+async def call_open(request: CallOpenRequest):
+    """Start a call receipt: prints the caller ID, feeds, holds the paper.
+
+    Deliberately synchronous rather than a background task — the caller needs
+    to know whether it actually got the printer before it starts tracking a
+    call it cannot finish printing.
+    """
+    try:
+        await call_sessions.open(
+            session_id=request.session_id,
+            title=request.title,
+            content=request.content,
+            feed_lines=request.feed_lines,
+            timestamp=request.timestamp,
+        )
+        return {"status": "open", **call_sessions.status()}
+    except CallSessionBusy as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception as e:
+        logger.error(f"call/open failed: {e}", exc_info=True)
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.post("/call/append")
+async def call_append(request: CallAppendRequest):
+    """Add to the open call receipt without cutting."""
+    try:
+        await call_sessions.append(
+            request.session_id, request.content, request.feed_lines
+        )
+        return {"status": "appended", **call_sessions.status()}
+    except CallSessionUnknown as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"call/append failed: {e}", exc_info=True)
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.post("/call/close")
+async def call_close(request: CallCloseRequest):
+    """Finish the call receipt, cut, and release the printer."""
+    try:
+        await call_sessions.close(
+            request.session_id, content=request.content, via=request.via
+        )
+        return {"status": "closed", "session_id": request.session_id}
+    except CallSessionUnknown as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"call/close failed: {e}", exc_info=True)
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@app.get("/call/status")
+async def call_status():
+    return call_sessions.status()
 
 
 @app.get("/queue/status")

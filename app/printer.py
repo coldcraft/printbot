@@ -166,6 +166,63 @@ class Printer:
         finally:
             await self.disconnect()
 
+    # ------------------------------------------------------------------
+    # Held-open sessions (Collie Manatee)
+    #
+    # A call receipt is printed in two halves separated by minutes: the caller
+    # ID while the phone is still ringing, and the outcome once the call ends.
+    # print_receipt() cannot express that -- it connects, prints, cuts and
+    # disconnects as one indivisible unit -- so these split it apart and hold
+    # the socket open in between.
+    #
+    # The paper must physically advance past the cutter for the caller ID to be
+    # readable mid-ring, and thermal feed is irreversible. The finished receipt
+    # therefore always carries a blank band in its middle. That is a property of
+    # the mechanism, not a defect: it reads as the separator between "who is
+    # calling" and "what happened".
+    # ------------------------------------------------------------------
+
+    async def session_begin(self, title: Optional[str], timestamp: str, content) -> None:
+        """Open a receipt: connect, brand, header, first body block. No cut."""
+        await self.connect()
+        await self._write(self.CMD_INIT)
+        await self._write(self.cmd_codepage)
+        await self._print_brand()
+        await self._print_header(title, self._parse_timestamp(timestamp))
+        await self._print_divider()
+        await self.session_append(content)
+
+    async def session_append(self, content) -> None:
+        """Add a body block to the open receipt."""
+        if content is None:
+            return
+        await self._write(self.CMD_ALIGN_LEFT)
+        for line in self._wrap_body(content):
+            await self._text(line + "\n")
+
+    async def session_feed(self, lines: int) -> None:
+        """Advance the paper so what is already printed clears the mechanism."""
+        count = max(0, min(int(lines), 20))  # 20 lines is already ~7cm of paper
+        if count:
+            await self._write(self.LF * count)
+
+    async def session_end(self, content=None, via: str = "call monitor") -> None:
+        """Close the receipt: final block, footer, cut, disconnect.
+
+        Disconnects in a finally so a mid-write failure still frees the socket
+        -- otherwise a dropped call receipt would wedge the printer for every
+        job behind it.
+        """
+        try:
+            await self.session_append(content)
+            await self._print_footer("", via)
+            await self._write(self.LF + self.LF)
+            await self._write(self.CMD_CUT)
+            await asyncio.sleep(0.3)
+            logger.info("Call receipt closed and cut")
+        finally:
+            await self.disconnect()
+
     async def _print_reminder(self, job: Dict):
         """Print reminder receipt"""
         timestamp = job.get("received_at", datetime.utcnow().isoformat())
@@ -181,7 +238,7 @@ class Printer:
             await self._text(line + "\n")
         await self._write(self.CMD_BOLD_OFF)
 
-        await self._print_footer(sender)
+        await self._print_footer(sender, job.get("via", "SMS"))
 
     async def _print_url_summary(self, job: Dict):
         """Print URL summary with QR code"""
@@ -214,7 +271,7 @@ class Printer:
             await self._print_qr_code(url)
             await self._text("\n")
 
-        await self._print_footer(sender)
+        await self._print_footer(sender, job.get("via", "SMS"))
 
     async def _print_list(self, job: Dict):
         """Print list receipt"""
@@ -239,7 +296,7 @@ class Printer:
                 for continuation in wrapped_lines[1:]:
                     await self._text(f"{self.LIST_CONTINUATION_PREFIX}{continuation}\n")
 
-        await self._print_footer(sender)
+        await self._print_footer(sender, job.get("via", "SMS"))
 
     def _split_list_items(self, content) -> List[str]:
         text = ""
@@ -342,7 +399,7 @@ class Printer:
             for line in self._wrap_body(answer_display):
                 await self._text(line + "\n")
 
-        await self._print_footer(sender)
+        await self._print_footer(sender, job.get("via", "SMS"))
 
     async def _print_generic(self, job: Dict):
         """Print generic receipt — no intent label, just the message."""
@@ -358,7 +415,7 @@ class Printer:
         for line in self._wrap_body(content):
             await self._text(line + "\n")
 
-        await self._print_footer(sender)
+        await self._print_footer(sender, job.get("via", "SMS"))
 
     def _divider(self) -> str:
         return "-" * self.CHAR_WIDTH
@@ -434,13 +491,21 @@ class Printer:
                 out.append("")  # blank line between paragraphs
         return out
 
-    async def _print_footer(self, sender: str):
-        """Standard receipt footer used across all intent types."""
+    async def _print_footer(self, sender: str, via: str = "SMS"):
+        """Standard receipt footer used across all intent types.
+
+        via="SMS" keeps the classic two-line footer; any other value (e.g.
+        "megamind") collapses to a single "printed by <via>" line so
+        machine-generated receipts don't claim to be SMS.
+        """
         await self._write(self.CMD_ALIGN_LEFT)
         await self._text("\n" + self._divider() + "\n")
         await self._write(self.CMD_ALIGN_CENTER)
-        await self._text(f"from {sender}\n")
-        await self._text("sent via SMS\n")
+        if via == "SMS":
+            await self._text(f"from {sender}\n")
+            await self._text("sent via SMS\n")
+        else:
+            await self._text(f"printed by {via}\n")
         await self._write(self.CMD_ALIGN_LEFT)
 
     async def _text(self, text: str):
@@ -529,7 +594,7 @@ class Printer:
             for line in self._wrap_body(caption):
                 await self._text(line + "\n")
 
-        await self._print_footer(sender)
+        await self._print_footer(sender, job.get("via", "SMS"))
 
     PHOTO_BAND_HEIGHT = 24  # rows per GS v 0 command — keeps each command small
 

@@ -232,6 +232,54 @@ class MockPrinter:
         await self._text(content + "\n")
         await self._text("\n" + "─" * 32 + "\n")
 
+    # Held-open sessions — see Printer.session_begin for the rationale.
+    #
+    # The simulator is fed one blob per receipt over a fresh socket, so unlike
+    # the real printer this cannot stream: the session accumulates in the buffer
+    # and is flushed whole at session_end. The upshot is that a simulated call
+    # receipt appears all at once when the call ends, rather than in two halves.
+    # Fine for checking layout, useless for checking the mid-ring read -- for
+    # that you need real paper.
+
+    async def session_begin(self, title, timestamp, content) -> None:
+        if not self.connected:
+            raise Exception("Mock printer not connected")
+        self.buffer = bytearray()
+        await self._write(self.CMD_INIT)
+        await self._write(self.CMD_ALIGN_CENTER)
+        if title:
+            await self._write(self.CMD_BOLD_ON)
+            await self._text(f"{title}\n")
+            await self._write(self.CMD_BOLD_OFF)
+        dt = self._parse_timestamp(timestamp)
+        await self._text(f"{dt.strftime('%b %d %Y  %H:%M')}\n")
+        await self._text("─" * 32 + "\n\n")
+        await self.session_append(content)
+
+    async def session_append(self, content) -> None:
+        if content is None:
+            return
+        if isinstance(content, list):
+            content = "\n".join(str(part) for part in content)
+        await self._write(self.CMD_ALIGN_LEFT)
+        await self._text(str(content).rstrip() + "\n")
+
+    async def session_feed(self, lines: int) -> None:
+        await self._write(self.LF * max(0, min(int(lines), 20)))
+
+    async def session_end(self, content=None, via: str = "call monitor") -> None:
+        try:
+            await self.session_append(content)
+            await self._text("\n" + "─" * 32 + "\n")
+            await self._write(self.CMD_ALIGN_CENTER)
+            await self._text(f"printed by {via}\n")
+            await self._write(self.LF + self.LF)
+            await self._write(self.CMD_CUT)
+            await self._send_to_simulator()
+            logger.info(f"[MOCK] Call receipt sent to simulator ({len(self.buffer)} bytes)")
+        finally:
+            self.buffer = bytearray()
+
     async def _text(self, text: str):
         """Write text to buffer"""
         await self._write(text.encode('utf-8', errors='replace'))
