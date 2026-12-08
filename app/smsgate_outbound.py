@@ -4,6 +4,7 @@ Sends SMS through the burner phone and reads the phone's inbox.
 """
 
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -36,6 +37,16 @@ def parse_gateway_time(value: Any) -> Optional[datetime]:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def is_short_code(recipient: Optional[str]) -> bool:
+    """A short code (3-8 bare digits, e.g. UPS alerts' 75137), not a phone number.
+
+    The gateway's phone-number check rejects these. It accepts the request (202) and
+    then fails the message with "sendSMS: Invalid phone number" unless it is told
+    to skip that check.
+    """
+    return bool(re.fullmatch(r"\d{3,8}", (recipient or "").strip()))
 
 
 def format_utc(moment: datetime) -> str:
@@ -73,12 +84,14 @@ class SMSGateOutbound:
 
         url = f"{self.base_url}/messages"
         payload = {"message": message, "phoneNumbers": [recipient]}
+        params = {"skipPhoneValidation": "true"} if is_short_code(recipient) else None
         try:
             async with self._client() as client:
                 resp = await client.post(
                     url,
                     auth=(self.username, self.password),
                     headers={"Content-Type": "application/json"},
+                    params=params,
                     json=payload,
                 )
         except Exception as e:
